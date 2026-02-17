@@ -1,0 +1,127 @@
+name: stage1_eqvae_example
+model_type: EQVAEModel
+num_gpu: 1
+manual_seed: 123
+
+datasets:
+  train:
+    name: train_paired
+    type: PairedImageDataset
+    dataroot_gt: ./datasets/train/gt
+    dataroot_lq: ./datasets/train/lq
+    io_backend:
+      type: disk
+    filename_tmpl: '{}'
+    phase: train
+    scale: 1
+    gt_size: 256
+    geometric_augs: true
+    batch_size_per_gpu: 2
+    num_worker_per_gpu: 2
+    pin_memory: true
+  val:
+    name: val_paired
+    type: PairedImageDataset
+    dataroot_gt: ./datasets/val/gt
+    dataroot_lq: ./datasets/val/lq
+    io_backend:
+      type: disk
+    filename_tmpl: '{}'
+    phase: val
+    scale: 1
+
+network_g:
+  type: RAVAE_EQ
+  embed_dim: 4
+  sample_posterior: true
+  EQ_rate: 0.5
+  optim:
+    lr: !!float 2e-4
+  ddconfig:
+    ch: 64
+    out_ch: 3
+    ch_mult: [1, 2, 4, 4]
+    num_res_blocks: 2
+    attn_resolutions: [16]
+    dropout: 0.0
+    in_channels: 3
+    resolution: 256
+    z_channels: 4
+    double_z: true
+    attn_type: vanilla
+    res_type: vanilla
+    freup_type: pad
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  total_iter: 100000
+  warmup_iter: -1
+  net_d_iters: 1
+  net_d_init_iters: 0
+  ema_decay: 0.999
+
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+  kl_opt:
+    type: KlLoss
+    loss_weight: 1.0
+
+  stage1_loss:
+    lambda_kl: 1.0
+    lambda_inv: 0.1
+    lambda_eqv: 0.1
+
+  pdps:
+    p0: 0.2
+    p1: 0.4
+    p2: 0.4
+    blur_sigma_max: 2.0
+    blur_kernel_max: 9
+    noise_std_max: 0.098
+    jpeg_q_min: 30
+    jpeg_q_max: 95
+    use_blur: true
+    use_noise: true
+    use_jpeg: true
+
+  dino:
+    model_name: dinov2_vits14
+    local_weight_path: ./weights/dinov2_vits14.pth
+    image_size: 518
+    patch_size: 14
+    feat_dim: 384
+    mean: [0.485, 0.456, 0.406]
+    std: [0.229, 0.224, 0.225]
+
+  eqv:
+    scale_factor: 0.5
+
+  optim_g:
+    type: Adam
+    lr: !!float 2e-4
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: CosineAnnealingRestartLR
+    periods: [100000]
+    restart_weights: [1]
+    eta_min: !!float 1e-7
+
+val:
+  val_freq: 1000
+  save_img: false
+  pbar: true
+  suffix: ~
+  metrics: ~
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: 5000
+  use_tb_logger: false
+  wandb: ~

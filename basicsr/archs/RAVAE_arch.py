@@ -188,7 +188,7 @@ class RAVAE(nn.Module):
         #采样过程合并到encode中
         z,posterior = self.encode(input,self.sample_posterior)
         dec = self.decode(z)
-        return dec, posterior
+        return dec, posterior, z
 
     def get_input(self, batch, k):
         # x = batch[k]
@@ -222,7 +222,7 @@ class RAVAE(nn.Module):
         x = self.get_input(batch, self.image_key)
         x = x.to(self.device)
         if not only_inputs:
-            xrec, posterior = self(x)
+            xrec, posterior, _ = self(x)
             if x.shape[1] > 3:
                 # colorize with random projection
                 assert xrec.shape[1] > 3

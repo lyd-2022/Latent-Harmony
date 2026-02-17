@@ -1,254 +1,242 @@
 from collections import OrderedDict
+from copy import deepcopy
 from os import path as osp
 from tqdm import tqdm
 
 import torch
 import torchvision.utils as tvu
+import pyiqa
 
-# from basicsr.archs import build_network
+from basicsr.archs import build_network
 from basicsr.losses import build_loss
 from basicsr.utils import get_root_logger, imwrite, tensor2img, img2tensor
+from basicsr.utils.hf_ops import extract_hf_fft
 from basicsr.utils.registry import MODEL_REGISTRY
 from .base_model import BaseModel
-import copy
-
-import pyiqa
-from .cal_ssim import SSIM
-from torch import nn
-# from basicsr.models import build_model
 
 
 @MODEL_REGISTRY.register()
 class VAEadapter(BaseModel):
+    """Stage-2 trainer for HF-LoRA alternating optimization."""
+
     def __init__(self, opt):
         super().__init__(opt)
 
-        # define network
-        self.net_g = build_model(opt['network_g'])
+        self.net_g = build_network(opt['network_g'])
         self.net_g = self.model_to_device(self.net_g)
-        self.ssim = SSIM().cuda()
-        self.l1 = nn.L1Loss().cuda()
+        self.print_network(self.net_g)
 
-        # define metric functions 
         if self.opt['val'].get('metrics') is not None:
             self.metric_funcs = {}
-            for _, opt in self.opt['val']['metrics'].items():
-                mopt = opt.copy()
+            for _, metric_opt in self.opt['val']['metrics'].items():
+                mopt = metric_opt.copy()
                 name = mopt.pop('type', None)
                 mopt.pop('better', None)
                 self.metric_funcs[name] = pyiqa.create_metric(name, device=self.device, **mopt)
 
-        # load pre-trained HQ ckpt, frozen decoder and codebook 
-        self.LQ_stage = self.opt['network_g'].get('LQ_stage', False)
-        if self.LQ_stage:
-            load_path = self.opt['path'].get('pretrain_network_hq', None)
-            assert load_path is not None, 'Need to specify hq prior model path in LQ stage'
-
-            # hq_opt = self.opt['network_g'].copy()
-            # hq_opt['LQ_stage'] = False
-            # self.net_hq = build_network(hq_opt)
-            # self.net_hq = self.model_to_device(self.net_hq)
-            # self.load_network(self.net_hq, load_path, self.opt['path']['strict_load'])
-
-            self.load_network(self.net_g, load_path, False)
-            # frozen_module_keywords = self.opt['network_g'].get('frozen_module_keywords', None)
-            # if frozen_module_keywords is not None:
-            #     for name, module in self.net_g.named_modules():
-            #         for fkw in frozen_module_keywords:
-            #             if fkw in name:
-            #                 for p in module.parameters():
-            #                     p.requires_grad = False
-            #                 break
-
-        # load pretrained models
         load_path = self.opt['path'].get('pretrain_network_g', None)
-        # print('#########################################################################',load_path)
-        logger = get_root_logger()
         if load_path is not None:
-            logger.info(f'Loading net_g from {load_path}')
-            self.load_network(self.net_g, load_path, self.opt['path']['strict_load'])
+            strict = self.opt['path'].get('strict_load_g', True)
+            self.load_network(self.net_g, load_path, strict)
 
         if self.is_train:
             self.init_training_settings()
-            # self.use_dis = (self.opt['train']['gan_opt']['loss_weight'] != 0)
-            # self.net_d_best = copy.deepcopy(self.net_d)
 
-        self.net_g_best = copy.deepcopy(self.net_g)
+        self.net_g_best = deepcopy(self.net_g)
 
     def init_training_settings(self):
-        logger = get_root_logger()
         train_opt = self.opt['train']
         self.net_g.train()
 
-        # define network net_d
-        # self.net_d = build_network(self.opt['network_d'])
-        # self.net_d = self.model_to_device(self.net_d)
-        # load pretrained d models
-        # load_path = self.opt['path'].get('pretrain_network_d', None)
-        # # print(load_path)
-        # if load_path is not None:
-        #     logger.info(f'Loading net_d from {load_path}')
-        #     self.load_network(self.net_d, load_path, self.opt['path'].get('strict_load_d', True))
+        stage2_opt = train_opt.get('stage2_loss', {})
+        self.lambda_hf_fid = float(stage2_opt.get('lambda_hf_fid', 1.0))
+        self.lambda_gan = float(stage2_opt.get('lambda_gan', 0.1))
+        self.alpha = float(train_opt.get('alpha', 0.5))
+        self.alternate_period = max(1, int(train_opt.get('alternate_period', 1)))
 
-        # self.net_d.train()
+        hf_opt = train_opt.get('hf', {})
+        self.hf_cutoff_ratio = float(hf_opt.get('cutoff_ratio', 0.15))
 
-        # define losses
         if train_opt.get('pixel_opt'):
             self.cri_pix = build_loss(train_opt['pixel_opt']).to(self.device)
         else:
-            self.cri_pix = None
+            self.cri_pix = build_loss({'type': 'L1Loss', 'loss_weight': 1.0, 'reduction': 'mean'}).to(self.device)
 
-        if train_opt.get('fft_opt'):
-            self.cri_fft = build_loss(train_opt['fft_opt']).to(self.device)
+        if train_opt.get('gan_opt'):
+            self.cri_gan = build_loss(train_opt['gan_opt']).to(self.device)
         else:
-            self.cri_fft = None
+            self.cri_gan = None
 
+        self.net_d_hf = None
+        if self.lambda_gan > 0:
+            disc_opt = self.opt.get('network_d_hf', train_opt.get('network_d_hf', None))
+            if disc_opt is None:
+                raise ValueError('GAN branch enabled but network_d_hf is not configured.')
+            self.net_d_hf = build_network(disc_opt)
+            self.net_d_hf = self.model_to_device(self.net_d_hf)
+            self.net_d_hf.train()
 
-        if train_opt.get('encoder_opt'):
-            train_opt['encoder_opt']['vae_weight'] = self.opt['network_g']['vae_weight']
-            train_opt['encoder_opt']['vae_config'] = self.opt['network_g']['config']
-            
-            
-            self.cri_encoder = build_loss(train_opt['encoder_opt']).to(self.device)
-            a = 0
+            load_d = self.opt['path'].get('pretrain_network_d_hf', None)
+            if load_d is not None:
+                strict_d = self.opt['path'].get('strict_load_d', True)
+                self.load_network(self.net_d_hf, load_d, strict_d)
 
-        # if train_opt.get('perceptual_opt'):
-        #     self.cri_perceptual = build_loss(train_opt['perceptual_opt']).to(self.device)
-        #     self.model_to_device(self.cri_perceptual)
-        # else:
-        #     self.cri_perceptual = None
-
-        # if train_opt.get('gan_opt'):
-        #     self.cri_gan = build_loss(train_opt['gan_opt']).to(self.device)
-
-        # self.net_d_iters = train_opt.get('net_d_iters', 1)
-        # self.net_d_init_iters = train_opt.get('net_d_init_iters', 0)
-
-        # set up optimizers and schedulers
         self.setup_optimizers()
         self.setup_schedulers()
 
+    def _build_optimizer(self, optim_cfg, params):
+        cfg = deepcopy(optim_cfg)
+        optim_type = cfg.pop('type')
+        return self.get_optimizer(optim_type, params, **cfg)
+
     def setup_optimizers(self):
         train_opt = self.opt['train']
-        optim_params = []
-        for k, v in self.net_g.named_parameters():
-            optim_params.append(v)
-            if not v.requires_grad:
-                logger = get_root_logger()
-                logger.warning(f'Params {k} will not be optimized.')
+        bare_g = self.get_bare_model(self.net_g)
+        if not hasattr(bare_g, 'get_lora_params'):
+            raise RuntimeError('network_g must implement get_lora_params(group) for Stage-2 training.')
 
-        # optimizer g
-        optim_type = train_opt['optim_g'].pop('type')
-        optim_class = getattr(torch.optim, optim_type)
-        self.optimizer_g = optim_class(optim_params, **train_opt['optim_g'])
-        self.optimizers.append(self.optimizer_g)
+        enc_params = bare_g.get_lora_params('enc')
+        dec_params = bare_g.get_lora_params('dec')
+        if len(enc_params) == 0 or len(dec_params) == 0:
+            raise RuntimeError('No LoRA params found in encoder/decoder groups.')
 
-        # optimizer d
-        # optim_type = train_opt['optim_d'].pop('type')
-        # optim_class = getattr(torch.optim, optim_type)
-        # self.optimizer_d = optim_class(self.net_d.parameters(), **train_opt['optim_d'])
-        # self.optimizers.append(self.optimizer_d)
+        enc_opt = train_opt.get('optim_enc', train_opt['optim_g'])
+        dec_opt = train_opt.get('optim_dec', train_opt['optim_g'])
+        self.optimizer_enc = self._build_optimizer(enc_opt, enc_params)
+        self.optimizer_dec = self._build_optimizer(dec_opt, dec_params)
+        self.optimizers.extend([self.optimizer_enc, self.optimizer_dec])
+
+        self.optimizer_d = None
+        if self.net_d_hf is not None:
+            d_params = [p for p in self.net_d_hf.parameters() if p.requires_grad]
+            optim_d_cfg = train_opt.get('optim_d', train_opt['optim_g'])
+            self.optimizer_d = self._build_optimizer(optim_d_cfg, d_params)
+            self.optimizers.append(self.optimizer_d)
 
     def feed_data(self, data):
         self.lq = data['lq'].to(self.device)
-        # self.lq_equalize = data['lq_equalize'].to(self.device)
-
         if 'gt' in data:
             self.gt = data['gt'].to(self.device)
 
-    def print_network(self, model):
-        num_params = 0
-        for p in model.parameters():
-            num_params += p.numel()
-        print(model)
-        print("The number of parameters: {}".format(num_params))
+    def _set_requires_grad(self, net, requires_grad):
+        if net is None:
+            return
+        for p in net.parameters():
+            p.requires_grad = requires_grad
+
+    def _set_training_stage(self, train_enc, train_dec, train_disc):
+        bare_g = self.get_bare_model(self.net_g)
+        bare_g.set_trainable_group(train_enc=train_enc, train_dec=train_dec)
+        self._set_requires_grad(self.net_d_hf, train_disc)
+
+    def _forward_g(self):
+        out = self.net_g(self.lq, alpha=self.alpha)
+        if isinstance(out, (list, tuple)):
+            if len(out) >= 3:
+                return out[0], out[1], out[2]
+            if len(out) == 2:
+                return out[0], out[1], None
+        return out, None, None
+
+    def _hf(self, x):
+        return extract_hf_fft(x, cutoff_ratio=self.hf_cutoff_ratio)
+
+    def _is_fhf_step(self, current_iter):
+        block = (current_iter - 1) // self.alternate_period
+        return block % 2 == 0
 
     def optimize_parameters(self, current_iter):
-        train_opt = self.opt['train']
-
-        # for p in self.net_d.parameters():
-        #     p.requires_grad = False
-        self.optimizer_g.zero_grad()
-
-        self.output ,self.posterior = self.net_g(self.lq)
-
-        # if current_iter==0:
-
-        l_g_total = 0
         loss_dict = OrderedDict()
+        hf_gt = self._hf(self.gt)
 
-        # ===================================================
-        # codebook loss
-        # if train_opt.get('codebook_opt', None):
-        #     l_codebook *= train_opt['codebook_opt']['loss_weight']
-        #     l_g_total += l_codebook.mean()
-        #     loss_dict['l_codebook'] = l_codebook.mean()
+        if self._is_fhf_step(current_iter):
+            # FHF-LoRA: update encoder LoRA only.
+            self._set_training_stage(train_enc=True, train_dec=False, train_disc=False)
+            self.optimizer_enc.zero_grad()
 
-        # semantic cluster loss, only for LQ stage!
-        # if train_opt.get('semantic_opt', None) and isinstance(l_semantic, torch.Tensor):
-        #     l_semantic *= train_opt['semantic_opt']['loss_weight']
-        #     l_semantic = l_semantic.mean()
-        #     l_g_total += l_semantic
-        #     loss_dict['l_semantic'] = l_semantic
+            recon, posterior, z = self._forward_g()
+            hf_pred = self._hf(recon)
+            l_hf_fid = self.cri_pix(hf_pred, hf_gt) * self.lambda_hf_fid
+            l_hf_fid.backward()
+            self.optimizer_enc.step()
 
-        # pixel loss
-        # if self.cri_pix:
+            self.output = recon
+            self.posterior = posterior
+            self.latent = z
+            loss_dict['l_hf_fid'] = l_hf_fid
+            loss_dict['stage'] = recon.new_tensor(0.0)
+        else:
+            # PHF-LoRA: update decoder LoRA (+ HF discriminator).
+            self._set_training_stage(train_enc=False, train_dec=True, train_disc=True)
 
-        l_pix = self.l1(self.output, self.gt)
-        # l_pix = 1 - self.ssim(self.output, self.gt)
-        l_g_total += l_pix
-        loss_dict['l_pix'] = l_pix
+            # 1) Discriminator step
+            if self.net_d_hf is not None and self.optimizer_d is not None:
+                self.optimizer_d.zero_grad()
+                with torch.no_grad():
+                    recon_det, _, _ = self._forward_g()
+                    hf_fake_det = self._hf(recon_det)
+                pred_real = self.net_d_hf(hf_gt)
+                pred_fake = self.net_d_hf(hf_fake_det.detach())
+                l_d_real = self.cri_gan(pred_real, True, is_disc=True)
+                l_d_fake = self.cri_gan(pred_fake, False, is_disc=True)
+                l_d_total = 0.5 * (l_d_real + l_d_fake)
+                l_d_total.backward()
+                self.optimizer_d.step()
+                loss_dict['l_d_real'] = l_d_real
+                loss_dict['l_d_fake'] = l_d_fake
 
-        if train_opt.get('fft_opt', None):
-            l_fft = self.cri_fft(self.output, self.gt)
-            l_g_total += l_fft
-            loss_dict['l_freq'] = l_fft
+            # 2) Decoder LoRA (generator) step
+            self.optimizer_dec.zero_grad()
+            recon, posterior, z = self._forward_g()
+            hf_pred = self._hf(recon)
 
-        if train_opt.get('encoder_opt', None):
-            l_encoder = self.cri_encoder(self.posterior, self.gt)
-            # l_encoder = self.cri_encoder(self.posterior, self.lq)
-            l_g_total += l_encoder
-            loss_dict['l_encoder'] = l_encoder
+            l_total = recon.new_tensor(0.0)
+            l_hf_fid = self.cri_pix(hf_pred, hf_gt) * self.lambda_hf_fid
+            l_total = l_total + l_hf_fid
+            loss_dict['l_hf_fid'] = l_hf_fid
 
-        l_g_total.mean().backward()
+            if self.net_d_hf is not None and self.cri_gan is not None and self.lambda_gan > 0:
+                pred_fake_g = self.net_d_hf(hf_pred)
+                l_hf_gan = self.cri_gan(pred_fake_g, True, is_disc=False) * self.lambda_gan
+                l_total = l_total + l_hf_gan
+                loss_dict['l_hf_gan'] = l_hf_gan
 
-        self.optimizer_g.step()
+            l_total.backward()
+            self.optimizer_dec.step()
+
+            self.output = recon
+            self.posterior = posterior
+            self.latent = z
+            loss_dict['stage'] = recon.new_tensor(1.0)
 
         self.log_dict = self.reduce_loss_dict(loss_dict)
 
     def test(self):
         self.net_g.eval()
-        net_g = self.get_bare_model(self.net_g)
-        min_size = 1500 * 1500  # use smaller min_size with limited GPU memory
-        lq_input = self.lq
-        # restoration = self.net_g(self.lq)
-        _, _, h, w = lq_input.shape
-        self.output,_ = net_g(lq_input)
+        with torch.no_grad():
+            recon, posterior, z = self._forward_g()
+        self.output = recon
+        self.posterior = posterior
+        self.latent = z
+        self.net_g.train()
 
-    def dist_validation(self, dataloader, current_iter, epoch, tb_logger, save_img, save_as_dir=None):
+    def dist_validation(self, dataloader, current_iter, tb_logger, save_img):
         logger = get_root_logger()
         logger.info('Only support single GPU validation.')
-        self.nondist_validation(dataloader, current_iter, epoch, tb_logger, save_img, save_as_dir)
+        self.nondist_validation(dataloader, current_iter, tb_logger, save_img)
 
-    def nondist_validation(self, dataloader, current_iter, epoch, tb_logger,
-                           save_img, save_as_dir):
+    def nondist_validation(self, dataloader, current_iter, tb_logger, save_img, save_as_dir=None):
         dataset_name = dataloader.dataset.opt['name']
         with_metrics = self.opt['val'].get('metrics') is not None
         if with_metrics:
-            self.metric_results = {
-                metric: 0
-                for metric in self.opt['val']['metrics'].keys()
-            }
+            self.metric_results = {metric: 0 for metric in self.opt['val']['metrics'].keys()}
 
         pbar = tqdm(total=len(dataloader), unit='image')
 
         if with_metrics:
-            if not hasattr(self, 'metric_results'):  # only execute in the first run
+            if not hasattr(self, 'metric_results'):
                 self.metric_results = {metric: 0 for metric in self.opt['val']['metrics'].keys()}
-            # initialize the best metric results for each dataset_name (supporting multiple validation datasets)
             self._initialize_best_metric_results(dataset_name)
-
-            # zero self.metric_results
             self.metric_results = {metric: 0 for metric in self.metric_results}
             self.key_metric = self.opt['val'].get('key_metric')
 
@@ -260,33 +248,31 @@ class VAEadapter(BaseModel):
             sr_img = tensor2img(self.output)
             metric_data = [img2tensor(sr_img).unsqueeze(0) / 255, self.gt]
 
-            # tentative for out of GPU memory
             del self.lq
             del self.output
             torch.cuda.empty_cache()
 
             if save_img:
                 if self.opt['is_train']:
-                    save_img_path = osp.join(self.opt['path']['visualization'], 'image_results',
-                                             f'{current_iter}',
-                                             f'{img_name}.png')
+                    save_img_path = osp.join(
+                        self.opt['path']['visualization'], 'image_results', f'{current_iter}', f'{img_name}.png'
+                    )
                 else:
                     if self.opt['val']['suffix']:
                         save_img_path = osp.join(
-                            self.opt['path']['visualization'], dataset_name,
-                            f'{img_name}_{self.opt["val"]["suffix"]}.png')
+                            self.opt['path']['visualization'], dataset_name, f'{img_name}_{self.opt["val"]["suffix"]}.png'
+                        )
                     else:
                         save_img_path = osp.join(
-                            self.opt['path']['visualization'], dataset_name,
-                            f'{img_name}_{self.opt["name"]}.png')
+                            self.opt['path']['visualization'], dataset_name, f'{img_name}_{self.opt["name"]}.png'
+                        )
                 if save_as_dir:
                     save_as_img_path = osp.join(save_as_dir, f'{img_name}.png')
                     imwrite(sr_img, save_as_img_path)
                 imwrite(sr_img, save_img_path)
 
             if with_metrics:
-                # calculate metrics
-                for name, opt_ in self.opt['val']['metrics'].items():
+                for name, _ in self.opt['val']['metrics'].items():
                     tmp_result = self.metric_funcs[name](*metric_data)
                     self.metric_results[name] += tmp_result.item()
 
@@ -296,46 +282,14 @@ class VAEadapter(BaseModel):
         pbar.close()
 
         if with_metrics:
-            # calculate average metric
             for metric in self.metric_results.keys():
                 self.metric_results[metric] /= (idx + 1)
-
-            if self.key_metric is not None:
-                # If the best metric is updated, update and save best model
-                to_update = self._update_best_metric_result(dataset_name, self.key_metric,
-                                                            self.metric_results[self.key_metric], current_iter)
-
-                if to_update:
-                    for name, opt_ in self.opt['val']['metrics'].items():
-                        self._update_metric_result(dataset_name, name, self.metric_results[name], current_iter)
-                    self.copy_model(self.net_g, self.net_g_best)
-                    # self.copy_model(self.net_d, self.net_d_best)
-                    self.save_network(self.net_g, 'net_g_best', current_iter, epoch)
-                    # self.save_network(self.net_d, 'net_d_best', current_iter, epoch)
-            else:
-                # update each metric separately
-                updated = []
-                for name, opt_ in self.opt['val']['metrics'].items():
-                    tmp_updated = self._update_best_metric_result(dataset_name, name, self.metric_results[name],
-                                                                  current_iter)
-                    updated.append(tmp_updated)
-                # save best model if any metric is updated
-                if sum(updated):
-                    self.copy_model(self.net_g, self.net_g_best)
-                    # self.copy_model(self.net_d, self.net_d_best)
-                    self.save_network(self.net_g, 'net_g_best', '')
-                    # self.save_network(self.net_d, 'net_d_best', '')
-
             self._log_validation_metric_values(current_iter, dataset_name, tb_logger)
 
     def _log_validation_metric_values(self, current_iter, dataset_name, tb_logger):
         log_str = f'Validation {dataset_name}\n'
         for metric, value in self.metric_results.items():
-            log_str += f'\t # {metric}: {value:.4f}'
-            if hasattr(self, 'best_metric_results'):
-                log_str += (f'\tBest: {self.best_metric_results[dataset_name][metric]["val"]:.4f} @ '
-                            f'{self.best_metric_results[dataset_name][metric]["iter"]} iter')
-            log_str += '\n'
+            log_str += f'\t # {metric}: {value:.4f}\n'
 
         logger = get_root_logger()
         logger.info(log_str)
@@ -351,7 +305,6 @@ class VAEadapter(BaseModel):
             code_idx = code_idx.repeat(1, 1, up_factor, up_factor)
             output_img = net_g.decode_indices(code_idx)
             output_img = tvu.make_grid(output_img, nrow=32)
-
         return output_img.unsqueeze(0)
 
     def get_current_visuals(self):
@@ -364,6 +317,7 @@ class VAEadapter(BaseModel):
         return out_dict
 
     def save(self, epoch, current_iter):
-        self.save_network(self.net_g, 'net_g', current_iter, epoch)
-        # self.save_network(self.net_d, 'net_d', current_iter, epoch)
+        self.save_network(self.net_g, 'net_g', current_iter)
+        if self.net_d_hf is not None:
+            self.save_network(self.net_d_hf, 'net_d_hf', current_iter)
         self.save_training_state(epoch, current_iter)

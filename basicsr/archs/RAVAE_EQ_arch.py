@@ -192,7 +192,7 @@ class RAVAE_EQ(nn.Module):
         z_eq = F.interpolate(z, scale_factor=self.EQ_rate, mode='bilinear', align_corners=False)
         dec_eq = self.decode(z_eq)
         dec = self.decode(z)
-        return dec, posterior, dec_eq
+        return dec, posterior, z, dec_eq
 
     def get_input(self, batch, k):
         # x = batch[k]
@@ -226,7 +226,7 @@ class RAVAE_EQ(nn.Module):
         x = self.get_input(batch, self.image_key)
         x = x.to(self.device)
         if not only_inputs:
-            xrec, posterior = self(x)
+            xrec, posterior, _, _ = self(x)
             if x.shape[1] > 3:
                 # colorize with random projection
                 assert xrec.shape[1] > 3

@@ -1,2 +1,4 @@
-/refer/
+/refer/*
+!/refer/configs/
+!/refer/configs/*.yml
 

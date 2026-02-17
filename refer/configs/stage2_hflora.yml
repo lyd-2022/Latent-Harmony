@@ -1,0 +1,131 @@
+name: stage2_hflora_example
+model_type: VAEadapter
+num_gpu: 1
+manual_seed: 123
+
+datasets:
+  train:
+    name: train_paired
+    type: PairedImageDataset
+    dataroot_gt: ./datasets/train/gt
+    dataroot_lq: ./datasets/train/lq
+    io_backend:
+      type: disk
+    filename_tmpl: '{}'
+    phase: train
+    scale: 1
+    gt_size: 256
+    geometric_augs: true
+    batch_size_per_gpu: 2
+    num_worker_per_gpu: 2
+    pin_memory: true
+  val:
+    name: val_paired
+    type: PairedImageDataset
+    dataroot_gt: ./datasets/val/gt
+    dataroot_lq: ./datasets/val/lq
+    io_backend:
+      type: disk
+    filename_tmpl: '{}'
+    phase: val
+    scale: 1
+
+network_g:
+  type: RAVAEHFLora
+  pretrain_vae_path: ./weights/stage1_eqvae.pth
+  pretrain_param_key: params
+  rank: 8
+  alpha: 1.0
+  dropout: 0.0
+  target_min_kernel: 3
+  vae_config:
+    type: RAVAE
+    embed_dim: 4
+    sample_posterior: true
+    optim:
+      lr: !!float 2e-4
+    ddconfig:
+      ch: 64
+      out_ch: 3
+      ch_mult: [1, 2, 4, 4]
+      num_res_blocks: 2
+      attn_resolutions: [16]
+      dropout: 0.0
+      in_channels: 3
+      resolution: 256
+      z_channels: 4
+      double_z: true
+      attn_type: vanilla
+      res_type: vanilla
+      freup_type: pad
+
+network_d_hf:
+  type: UNetDiscriminatorSN
+  num_in_ch: 3
+  num_feat: 64
+  skip_connection: true
+
+path:
+  pretrain_network_g: ~
+  pretrain_network_d_hf: ~
+  strict_load_g: true
+  strict_load_d: true
+  resume_state: ~
+
+train:
+  total_iter: 100000
+  warmup_iter: -1
+  alpha: 0.5
+  alternate_period: 1
+
+  hf:
+    cutoff_ratio: 0.15
+
+  stage2_loss:
+    lambda_hf_fid: 1.0
+    lambda_gan: 0.1
+
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+  gan_opt:
+    type: GANLoss
+    gan_type: hinge
+    loss_weight: 1.0
+
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    betas: [0.9, 0.99]
+  optim_enc:
+    type: Adam
+    lr: !!float 1e-4
+    betas: [0.9, 0.99]
+  optim_dec:
+    type: Adam
+    lr: !!float 1e-4
+    betas: [0.9, 0.99]
+  optim_d:
+    type: Adam
+    lr: !!float 1e-4
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: CosineAnnealingRestartLR
+    periods: [100000]
+    restart_weights: [1]
+    eta_min: !!float 1e-7
+
+val:
+  val_freq: 1000
+  save_img: false
+  pbar: true
+  suffix: ~
+  metrics: ~
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: 5000
+  use_tb_logger: false
+  wandb: ~
